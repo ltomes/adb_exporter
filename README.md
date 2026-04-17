@@ -1,5 +1,9 @@
 # adb_exporter
 
+[![build and publish](https://github.com/ltomes/adb_exporter/actions/workflows/release.yml/badge.svg)](https://github.com/ltomes/adb_exporter/actions/workflows/release.yml)
+[![release](https://img.shields.io/github/v/release/ltomes/adb_exporter?sort=semver)](https://github.com/ltomes/adb_exporter/releases)
+[![license](https://img.shields.io/github/license/ltomes/adb_exporter)](LICENSE)
+
 A Prometheus exporter that scrapes Android devices over ADB TCP and exposes system metrics on `/metrics`. **No APK is installed on the device** — every metric is read with shell commands over the ADB protocol, so the same exporter works against phones, tablets, set-top boxes (Shield, Fire TV, etc.), Chromecast with Google TV, and other Android-based hardware.
 
 Optionally ships per-device logcat (crash / boot / error streams) to Loki.

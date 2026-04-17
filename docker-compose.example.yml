@@ -1,8 +1,9 @@
 services:
   adb-exporter:
-    build: .
-    # Or pull a prebuilt image once you publish one:
-    # image: ghcr.io/<your-user>/adb-exporter:latest
+    # Prebuilt multi-arch image (linux/amd64 + linux/arm64):
+    image: ghcr.io/ltomes/adb_exporter:latest
+    # Or build locally:
+    # build: .
     container_name: adb-exporter
     restart: unless-stopped
     env_file:
