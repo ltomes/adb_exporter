@@ -1,0 +1,26 @@
+services:
+  adb-exporter:
+    build: .
+    # Or pull a prebuilt image once you publish one:
+    # image: ghcr.io/<your-user>/adb-exporter:latest
+    container_name: adb-exporter
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${HOST_PORT:-9101}:${LISTEN_PORT:-9101}/tcp"
+    volumes:
+      # Private ADB key used to authenticate against each device.
+      # The key MUST already be authorized on every device (see README).
+      # Files must be readable by UID 65532 (the distroless nonroot user):
+      #   chown 65532:65532 keys/adbkey keys/adbkey.pub
+      - ./keys:/keys:ro
+
+    # Runtime hardening. The exporter writes nothing to disk, holds no state,
+    # and needs no Linux capabilities — so we can lock it down aggressively.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100

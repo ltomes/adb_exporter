@@ -1,0 +1,11 @@
+# Drop-in scrape job for adb_exporter.
+# Paste this under `scrape_configs:` in your prometheus.yml.
+# Assumes the exporter is reachable as `adb-exporter:9101` (the default
+# container/service name in docker-compose.example.yml). Change the target
+# if you run it elsewhere.
+
+- job_name: adb_exporter
+  scrape_interval: 30s
+  scrape_timeout: 15s      # must be >= SCRAPE_TIMEOUT env on the exporter
+  static_configs:
+    - targets: ['adb-exporter:9101']

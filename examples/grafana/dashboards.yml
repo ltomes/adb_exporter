@@ -1,0 +1,19 @@
+# Grafana dashboard provider.
+# Drop into /etc/grafana/provisioning/dashboards/.
+# Mount or copy the repo's dashboard.json into /var/lib/grafana/dashboards/
+# on the Grafana container. Remember to first replace the DS UID placeholder:
+#   sed 's/PROMETHEUS_DS_UID/prometheus/g' dashboard.json > adb_exporter.json
+
+apiVersion: 1
+
+providers:
+  - name: adb_exporter
+    orgId: 1
+    folder: Android
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

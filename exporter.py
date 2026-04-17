@@ -1,0 +1,563 @@
+"""Prometheus exporter for Android devices via ADB.
+
+Connects to Android devices over ADB and exposes system metrics
+for Prometheus to scrape. No APK install needed on the devices.
+
+Features:
+  - CPU, memory, disk, network, battery, load average metrics
+  - Wake/sleep state, foreground app, boot reason tracking
+  - Optional: persistent kernel error log drain (dmesg errors saved to disk)
+"""
+
+import asyncio
+import logging
+import os
+import re
+import time
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+_LOGGER = logging.getLogger(__name__)
+
+# Config from environment
+DEVICES_ENV = os.environ.get("ADB_DEVICES", "")  # "name:host:port:keypath,..."
+LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "9101"))
+SCRAPE_TIMEOUT = int(os.environ.get("SCRAPE_TIMEOUT", "10"))
+
+# Log drain config
+LOG_DRAIN_ENABLED = os.environ.get("LOG_DRAIN", "false").lower() in ("true", "1", "yes")
+LOG_DRAIN_POLL_INTERVAL = int(os.environ.get("LOG_DRAIN_POLL_INTERVAL", "60"))  # seconds
+LOKI_URL = os.environ.get("LOKI_URL", "http://loki:3100")  # Loki push endpoint
+
+
+_LABEL_TRANS = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": " ", "\r": " "})
+
+
+def _sanitize_label(value: str) -> str:
+    """Escape a string for safe inclusion in a Prometheus label value.
+
+    Prometheus exposition format requires `\\`, `"` and `\\n` to be escaped.
+    Untrusted device output (package names, boot reasons, etc.) flows into
+    label values, so this guards against metric-line injection.
+    """
+    return value.translate(_LABEL_TRANS)
+
+
+def parse_devices(env: str) -> list[dict]:
+    """Parse ADB_DEVICES env var into device configs.
+
+    Format: name:host:port:keypath:drain,name:host:port:keypath:drain
+    The drain field is optional (true/false). Defaults to the global LOG_DRAIN setting.
+    """
+    devices = []
+    for entry in env.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = entry.split(":")
+        if len(parts) < 3:
+            _LOGGER.warning("Skipping malformed device entry: %s", entry)
+            continue
+        drain_str = parts[4].strip().lower() if len(parts) > 4 else ""
+        if drain_str in ("true", "1", "yes"):
+            drain = True
+        elif drain_str in ("false", "0", "no"):
+            drain = False
+        else:
+            drain = LOG_DRAIN_ENABLED  # fall back to global setting
+        devices.append({
+            "name": parts[0],
+            "host": parts[1],
+            "port": int(parts[2]) if len(parts) > 2 else 5555,
+            "key_path": parts[3] if len(parts) > 3 else "/keys/adbkey",
+            "drain": drain,
+        })
+    return devices
+
+
+class AdbDeviceCollector:
+    """Collects metrics from a single Android device via ADB."""
+
+    def __init__(self, name: str, host: str, port: int, key_path: str, drain: bool = False):
+        self.name = name
+        self.host = host
+        self.port = port
+        self.key_path = key_path
+        self.drain_enabled = drain
+        self._device = None
+        self._connected = False
+        self._last_dmesg_ts: float = 0.0
+
+    async def connect(self) -> bool:
+        try:
+            from adb_shell.adb_device_async import AdbDeviceTcpAsync
+            from adb_shell.auth.sign_pythonrsa import PythonRSASigner
+
+            signer = PythonRSASigner.FromRSAKeyPath(self.key_path)
+            self._device = AdbDeviceTcpAsync(self.host, self.port)
+            await self._device.connect(rsa_keys=[signer], auth_timeout_s=10)
+            self._connected = True
+            _LOGGER.info("Connected to %s (%s:%d)", self.name, self.host, self.port)
+            return True
+        except Exception as err:
+            _LOGGER.warning("Connection to %s failed: %s", self.name, err)
+            self._connected = False
+            self._device = None
+            return False
+
+    async def _shell(self, cmd: str) -> str | None:
+        if not self._connected or not self._device:
+            if not await self.connect():
+                return None
+        try:
+            return await asyncio.wait_for(
+                self._device.shell(cmd), timeout=SCRAPE_TIMEOUT
+            )
+        except Exception:
+            # Includes asyncio.TimeoutError — drop the connection so the
+            # next call reconnects rather than reusing a wedged one.
+            self._connected = False
+            self._device = None
+            return None
+
+    async def collect(self) -> str:
+        """Collect all metrics and return Prometheus text format."""
+        result = await self._shell(
+            "cat /proc/stat | head -1; "
+            "echo '---SEP---'; "
+            "cat /proc/meminfo | head -10; "
+            "echo '---SEP---'; "
+            "cat /proc/uptime; "
+            "echo '---SEP---'; "
+            "dumpsys battery 2>/dev/null | grep -E 'level|temperature|status|health|voltage'; "
+            "echo '---SEP---'; "
+            "df /data 2>/dev/null | tail -1; "
+            "echo '---SEP---'; "
+            "cat /proc/net/dev 2>/dev/null | grep -E 'wlan0|eth0'; "
+            "echo '---SEP---'; "
+            "cat /proc/loadavg; "
+            "echo '---SEP---'; "
+            "dumpsys power 2>/dev/null | grep mWakefulness; "
+            "echo '---SEP---'; "
+            "dumpsys activity activities 2>/dev/null | grep mResumedActivity; "
+            "echo '---SEP---'; "
+            "getprop sys.boot.reason 2>/dev/null; "
+            "echo '---SEP---'; "
+            "cat /proc/sys/kernel/random/boot_id 2>/dev/null; "
+            "echo '---SEP---'; "
+            "dumpsys thermalservice 2>/dev/null | grep -E 'Temperature\\{|CoolingDevice\\{'; "
+            "echo '---SEP---'; "
+            "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null"
+        )
+
+        if not result:
+            return self._up_metric(0)
+
+        parts = result.split("---SEP---")
+        lines = [self._up_metric(1)]
+        dev = _sanitize_label(self.name)
+
+        if len(parts) > 0:
+            lines.extend(self._parse_cpu(dev, parts[0].strip()))
+        if len(parts) > 1:
+            lines.extend(self._parse_memory(dev, parts[1].strip()))
+        if len(parts) > 2:
+            lines.extend(self._parse_uptime(dev, parts[2].strip()))
+        if len(parts) > 3:
+            lines.extend(self._parse_battery(dev, parts[3].strip()))
+        if len(parts) > 4:
+            lines.extend(self._parse_disk(dev, parts[4].strip()))
+        if len(parts) > 5:
+            lines.extend(self._parse_network(dev, parts[5].strip()))
+        if len(parts) > 6:
+            lines.extend(self._parse_loadavg(dev, parts[6].strip()))
+        if len(parts) > 7:
+            lines.extend(self._parse_wakefulness(dev, parts[7].strip()))
+        if len(parts) > 8:
+            lines.extend(self._parse_foreground_app(dev, parts[8].strip()))
+        if len(parts) > 9:
+            lines.extend(self._parse_boot_reason(dev, parts[9].strip()))
+        if len(parts) > 10:
+            lines.extend(self._parse_boot_id(dev, parts[10].strip()))
+
+        # Thermal
+        if len(parts) > 11:
+            lines.extend(self._parse_thermal(dev, parts[11].strip()))
+
+        # CPU frequency
+        if len(parts) > 12:
+            lines.extend(self._parse_cpu_freq(dev, parts[12].strip()))
+
+        return "\n".join(lines) + "\n"
+
+    def _up_metric(self, value: int) -> str:
+        dev = _sanitize_label(self.name)
+        host = _sanitize_label(self.host)
+        return f'android_up{{device="{dev}",host="{host}"}} {value}'
+
+    def _parse_cpu(self, dev: str, text: str) -> list[str]:
+        m = re.match(r"cpu\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", text)
+        if not m:
+            return []
+        labels = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"]
+        lines = []
+        for i, label in enumerate(labels):
+            jiffies = int(m.group(i + 1))
+            lines.append(f'android_cpu_jiffies_total{{device="{dev}",mode="{label}"}} {jiffies}')
+        return lines
+
+    def _parse_memory(self, dev: str, text: str) -> list[str]:
+        lines = []
+        for line in text.split("\n"):
+            m = re.match(r"(\w+):\s+(\d+)\s+kB", line)
+            if m:
+                key = m.group(1)
+                val_bytes = int(m.group(2)) * 1024
+                metric_name = key.lower()
+                lines.append(f'android_memory_bytes{{device="{dev}",type="{metric_name}"}} {val_bytes}')
+        return lines
+
+    def _parse_uptime(self, dev: str, text: str) -> list[str]:
+        parts = text.split()
+        if len(parts) >= 1:
+            return [f'android_uptime_seconds{{device="{dev}"}} {parts[0]}']
+        return []
+
+    def _parse_battery(self, dev: str, text: str) -> list[str]:
+        lines = []
+        for line in text.split("\n"):
+            line = line.strip()
+            if "level:" in line:
+                m = re.search(r"level:\s*(\d+)", line)
+                if m:
+                    lines.append(f'android_battery_level{{device="{dev}"}} {m.group(1)}')
+            elif "temperature:" in line:
+                m = re.search(r"temperature:\s*(\d+)", line)
+                if m:
+                    temp_c = int(m.group(1)) / 10.0
+                    lines.append(f'android_battery_temperature_celsius{{device="{dev}"}} {temp_c}')
+            elif "voltage:" in line:
+                m = re.search(r"voltage:\s*(\d+)", line)
+                if m:
+                    lines.append(f'android_battery_voltage_mv{{device="{dev}"}} {m.group(1)}')
+            elif "status:" in line:
+                m = re.search(r"status:\s*(\d+)", line)
+                if m:
+                    lines.append(f'android_battery_status{{device="{dev}"}} {m.group(1)}')
+            elif "health:" in line:
+                m = re.search(r"health:\s*(\d+)", line)
+                if m:
+                    lines.append(f'android_battery_health{{device="{dev}"}} {m.group(1)}')
+        return lines
+
+    def _parse_disk(self, dev: str, text: str) -> list[str]:
+        parts = text.split()
+        if len(parts) >= 4:
+            try:
+                total = int(parts[1]) * 1024
+                used = int(parts[2]) * 1024
+                avail = int(parts[3]) * 1024
+                return [
+                    f'android_disk_bytes_total{{device="{dev}",mount="/data"}} {total}',
+                    f'android_disk_bytes_used{{device="{dev}",mount="/data"}} {used}',
+                    f'android_disk_bytes_available{{device="{dev}",mount="/data"}} {avail}',
+                ]
+            except (ValueError, IndexError):
+                pass
+        return []
+
+    def _parse_network(self, dev: str, text: str) -> list[str]:
+        lines = []
+        for line in text.split("\n"):
+            line = line.strip()
+            m = re.match(r"(\w+):\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\d+)\s+(\d+)", line)
+            if m:
+                iface = _sanitize_label(m.group(1))
+                rx_bytes = m.group(2)
+                rx_packets = m.group(3)
+                tx_bytes = m.group(4)
+                tx_packets = m.group(5)
+                lines.extend([
+                    f'android_network_receive_bytes_total{{device="{dev}",interface="{iface}"}} {rx_bytes}',
+                    f'android_network_receive_packets_total{{device="{dev}",interface="{iface}"}} {rx_packets}',
+                    f'android_network_transmit_bytes_total{{device="{dev}",interface="{iface}"}} {tx_bytes}',
+                    f'android_network_transmit_packets_total{{device="{dev}",interface="{iface}"}} {tx_packets}',
+                ])
+        return lines
+
+    def _parse_loadavg(self, dev: str, text: str) -> list[str]:
+        parts = text.split()
+        if len(parts) >= 3:
+            return [
+                f'android_load1{{device="{dev}"}} {parts[0]}',
+                f'android_load5{{device="{dev}"}} {parts[1]}',
+                f'android_load15{{device="{dev}"}} {parts[2]}',
+            ]
+        return []
+
+    def _parse_wakefulness(self, dev: str, text: str) -> list[str]:
+        awake = 1 if "Awake" in text else 0
+        return [f'android_awake{{device="{dev}"}} {awake}']
+
+    def _parse_foreground_app(self, dev: str, text: str) -> list[str]:
+        m = re.search(r"(\S+)/", text)
+        if m:
+            pkg = _sanitize_label(m.group(1))
+            return [f'android_foreground_app{{device="{dev}",package="{pkg}"}} 1']
+        return []
+
+    def _parse_boot_reason(self, dev: str, text: str) -> list[str]:
+        reason = _sanitize_label(text.strip())
+        if reason:
+            return [f'android_boot_reason{{device="{dev}",reason="{reason}"}} 1']
+        return []
+
+    def _parse_boot_id(self, dev: str, text: str) -> list[str]:
+        boot_id = _sanitize_label(text.strip())
+        if boot_id:
+            return [f'android_boot_id{{device="{dev}",boot_id="{boot_id}"}} 1']
+        return []
+
+    def _parse_thermal(self, dev: str, text: str) -> list[str]:
+        """Parse thermalservice dump for Temperature and CoolingDevice entries.
+
+        Temperature{mValue=47.5, mType=0, mName=CPU0, mStatus=0}
+        CoolingDevice{mValue=0, mType=0, mName=FAN}
+        """
+        lines = []
+        for line in text.split("\n"):
+            line = line.strip()
+            # Temperature entries
+            m = re.search(
+                r"Temperature\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+),\s*mStatus=(\d+)\}",
+                line,
+            )
+            if m:
+                value = float(m.group(1))
+                name = _sanitize_label(m.group(3).lower())
+                status = int(m.group(4))
+                if value != 0.0:  # skip zeroed-out sensors
+                    lines.append(
+                        f'android_temperature_celsius{{device="{dev}",sensor="{name}"}} {value}'
+                    )
+                    lines.append(
+                        f'android_thermal_status{{device="{dev}",sensor="{name}"}} {status}'
+                    )
+                continue
+
+            # Cooling device entries
+            m = re.search(
+                r"CoolingDevice\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+)\}",
+                line,
+            )
+            if m:
+                value = float(m.group(1))
+                name = _sanitize_label(m.group(3).lower())
+                lines.append(
+                    f'android_cooling_device{{device="{dev}",name="{name}"}} {value}'
+                )
+        return lines
+
+    def _parse_cpu_freq(self, dev: str, text: str) -> list[str]:
+        lines = []
+        for i, line in enumerate(text.strip().split("\n")):
+            line = line.strip()
+            if line:
+                try:
+                    freq_mhz = int(line) / 1000
+                    lines.append(
+                        f'android_cpu_freq_mhz{{device="{dev}",cpu="{i}"}} {freq_mhz}'
+                    )
+                except ValueError:
+                    pass
+        return lines
+
+    # -- Log drain: push to Loki with per-device labels --
+
+    async def drain_logs(self, loki_url: str) -> None:
+        """Pull new crash and error logs and push to Loki with device-specific labels.
+
+        Each log category (crash, boot, error) is sent as a separate stream
+        with labels {job="adb_exporter", device="<name>", category="<type>"}.
+        """
+        if not self.drain_enabled:
+            return
+
+        if self._last_dmesg_ts > 0:
+            ts_str = time.strftime("%m-%d %H:%M:%S.000", time.localtime(self._last_dmesg_ts))
+            time_flag = f'-t "{ts_str}"'
+        else:
+            time_flag = "-t 50"
+
+        cmd = (
+            f'logcat -d -b crash {time_flag} 2>/dev/null; '
+            f'echo "---LOGCAT_SEP---"; '
+            f'logcat -d -b events -s "boot_progress_start" {time_flag} 2>/dev/null; '
+            f'echo "---LOGCAT_SEP---"; '
+            f'logcat -d *:E {time_flag} 2>/dev/null | tail -100'
+        )
+
+        result = await self._shell(cmd)
+        if not result:
+            return
+
+        self._last_dmesg_ts = time.time()
+        parts = result.split("---LOGCAT_SEP---")
+
+        categories = [
+            ("crash", parts[0].strip() if len(parts) > 0 else ""),
+            ("boot", parts[1].strip() if len(parts) > 1 else ""),
+            ("error", parts[2].strip() if len(parts) > 2 else ""),
+        ]
+
+        streams = []
+        now_ns = str(int(time.time() * 1e9))
+
+        for category, text in categories:
+            lines = [l.strip() for l in text.split("\n") if l.strip() and not l.startswith("---")]
+            if not lines:
+                continue
+
+            values = [[now_ns, line] for line in lines]
+            streams.append({
+                "stream": {
+                    "job": "adb_exporter",
+                    "device": self.name,
+                    "host": self.host,
+                    "category": category,
+                },
+                "values": values,
+            })
+
+        if not streams:
+            return
+
+        # Push to Loki
+        import json
+        import urllib.request
+        payload = json.dumps({"streams": streams}).encode()
+        url = f"{loki_url}/loki/api/v1/push"
+
+        try:
+            req = urllib.request.Request(
+                url, data=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=5)
+            total = sum(len(s["values"]) for s in streams)
+            _LOGGER.debug("Pushed %d log lines from %s to Loki", total, self.name)
+        except Exception as err:
+            _LOGGER.warning("Failed to push logs for %s to Loki: %s", self.name, err)
+
+
+class MetricsCollector:
+    """Manages all device collectors."""
+
+    def __init__(self, devices: list[dict]):
+        self.collectors = [
+            AdbDeviceCollector(**d) for d in devices
+        ]
+
+    async def collect_all(self) -> str:
+        tasks = [c.collect() for c in self.collectors]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        lines = []
+        for r in results:
+            if isinstance(r, str):
+                lines.append(r)
+            else:
+                _LOGGER.error("Collection error: %s", r)
+        return "\n".join(lines)
+
+    async def drain_all_logs(self, loki_url: str) -> None:
+        tasks = [c.drain_logs(loki_url) for c in self.collectors]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for r in results:
+            if isinstance(r, Exception):
+                _LOGGER.error("Log drain error: %s", r)
+
+
+# Global collector
+_collector: MetricsCollector | None = None
+_loop: asyncio.AbstractEventLoop | None = None
+
+
+class MetricsHandler(BaseHTTPRequestHandler):
+    """HTTP handler for /metrics endpoint."""
+
+    def do_GET(self):
+        if self.path == "/metrics":
+            future = asyncio.run_coroutine_threadsafe(
+                _collector.collect_all(), _loop
+            )
+            try:
+                body = future.result(timeout=SCRAPE_TIMEOUT)
+            except Exception as e:
+                _LOGGER.error("Scrape failed: %s", e)
+                body = ""
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+
+async def _log_drain_loop():
+    """Periodically drain error/crash logs from all devices to Loki."""
+    _LOGGER.info(
+        "Log drain enabled: poll=%ds, loki=%s (per-device labeled streams)",
+        LOG_DRAIN_POLL_INTERVAL, LOKI_URL,
+    )
+    while True:
+        await asyncio.sleep(LOG_DRAIN_POLL_INTERVAL)
+        await _collector.drain_all_logs(LOKI_URL)
+
+
+def main():
+    global _collector, _loop
+
+    devices = parse_devices(DEVICES_ENV)
+    if not devices:
+        _LOGGER.error("No devices configured. Set ADB_DEVICES env var.")
+        _LOGGER.error("Format: name:host:port:keypath,name:host:port:keypath")
+        return
+
+    _LOGGER.info("Configured devices: %s", [
+        f'{d["name"]} (drain={"on" if d["drain"] else "off"})' for d in devices
+    ])
+
+    _collector = MetricsCollector(devices)
+
+    # Run asyncio event loop in background
+    _loop = asyncio.new_event_loop()
+
+    import threading
+    t = threading.Thread(target=_loop.run_forever, daemon=True)
+    t.start()
+
+    # Initial connections
+    for c in _collector.collectors:
+        future = asyncio.run_coroutine_threadsafe(c.connect(), _loop)
+        try:
+            future.result(timeout=15)
+        except Exception as e:
+            _LOGGER.warning("Initial connect to %s failed: %s", c.name, e)
+
+    # Start dmesg drain if enabled
+    if LOG_DRAIN_ENABLED:
+        asyncio.run_coroutine_threadsafe(_log_drain_loop(), _loop)
+
+    _LOGGER.info("Listening on :%d/metrics", LISTEN_PORT)
+    server = HTTPServer(("0.0.0.0", LISTEN_PORT), MetricsHandler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

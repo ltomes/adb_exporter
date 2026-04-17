@@ -1,0 +1,15 @@
+# Grafana datasource provisioning.
+# Drop into /etc/grafana/provisioning/datasources/.
+# The UID `prometheus` matches the placeholder used by dashboard.json after
+# you run: sed -i 's/PROMETHEUS_DS_UID/prometheus/g' dashboard.json
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

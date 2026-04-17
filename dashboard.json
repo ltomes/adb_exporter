@@ -1,0 +1,232 @@
+{
+  "dashboard": {
+    "title": "Android Devices (ADB)",
+    "tags": ["android", "adb", "media"],
+    "timezone": "browser",
+    "refresh": "30s",
+    "time": { "from": "now-6h", "to": "now" },
+    "templating": {
+      "list": [
+        {
+          "name": "device",
+          "type": "query",
+          "datasource": { "uid": "PROMETHEUS_DS_UID", "type": "prometheus" },
+          "query": "label_values(android_up, device)",
+          "refresh": 2,
+          "multi": false,
+          "includeAll": true,
+          "current": { "text": "All", "value": "$__all" }
+        }
+      ]
+    },
+    "panels": [
+      {
+        "title": "Device Status",
+        "type": "stat",
+        "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_up{device=~\"$device\"}", "legendFormat": "{{device}}" }],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+            ],
+            "thresholds": { "mode": "absolute", "steps": [{ "value": null, "color": "red" }, { "value": 1, "color": "green" }] }
+          }
+        }
+      },
+      {
+        "title": "Awake",
+        "type": "stat",
+        "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_awake{device=~\"$device\"}", "legendFormat": "{{device}}" }],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              { "type": "value", "options": { "0": { "text": "Asleep", "color": "yellow" }, "1": { "text": "Awake", "color": "green" } } }
+            ],
+            "thresholds": { "mode": "absolute", "steps": [{ "value": null, "color": "yellow" }, { "value": 1, "color": "green" }] }
+          }
+        }
+      },
+      {
+        "title": "Uptime",
+        "type": "stat",
+        "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_uptime_seconds{device=~\"$device\"}", "legendFormat": "{{device}}" }],
+        "fieldConfig": { "defaults": { "unit": "dtdurations" } }
+      },
+      {
+        "title": "Foreground App",
+        "type": "stat",
+        "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_foreground_app{device=~\"$device\"}", "legendFormat": "{{device}}: {{package}}" }],
+        "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "1": { "text": "" } } }] } },
+        "options": { "textMode": "name", "colorMode": "background_fixed" }
+      },
+      {
+        "title": "CPU Usage",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "rate(android_cpu_jiffies_total{device=~\"$device\",mode=\"user\"}[1m]) / on(device) sum by (device) (rate(android_cpu_jiffies_total{device=~\"$device\"}[1m]))", "legendFormat": "{{device}} user" },
+          { "expr": "rate(android_cpu_jiffies_total{device=~\"$device\",mode=\"system\"}[1m]) / on(device) sum by (device) (rate(android_cpu_jiffies_total{device=~\"$device\"}[1m]))", "legendFormat": "{{device}} system" },
+          { "expr": "rate(android_cpu_jiffies_total{device=~\"$device\",mode=\"iowait\"}[1m]) / on(device) sum by (device) (rate(android_cpu_jiffies_total{device=~\"$device\"}[1m]))", "legendFormat": "{{device}} iowait" },
+          { "expr": "(rate(android_cpu_jiffies_total{device=~\"$device\",mode=\"irq\"}[1m]) + rate(android_cpu_jiffies_total{device=~\"$device\",mode=\"softirq\"}[1m])) / on(device) sum by (device) (rate(android_cpu_jiffies_total{device=~\"$device\"}[1m]))", "legendFormat": "{{device}} irq" }
+        ],
+        "fieldConfig": { "defaults": { "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" } }, "unit": "percentunit" } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "Load Average",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "android_load1{device=~\"$device\"}", "legendFormat": "{{device}} 1m" },
+          { "expr": "android_load5{device=~\"$device\"}", "legendFormat": "{{device}} 5m" },
+          { "expr": "android_load15{device=~\"$device\"}", "legendFormat": "{{device}} 15m" }
+        ],
+        "fieldConfig": { "defaults": { "custom": { "fillOpacity": 10 } } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "Memory Usage",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "android_memory_bytes{device=~\"$device\",type=\"memtotal\"} - android_memory_bytes{device=~\"$device\",type=\"memavailable\"}", "legendFormat": "{{device}} used" },
+          { "expr": "android_memory_bytes{device=~\"$device\",type=\"memavailable\"}", "legendFormat": "{{device}} available" },
+          { "expr": "android_memory_bytes{device=~\"$device\",type=\"cached\"}", "legendFormat": "{{device}} cached" }
+        ],
+        "fieldConfig": { "defaults": { "unit": "bytes", "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" } } } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "Memory Percent Used",
+        "type": "gauge",
+        "gridPos": { "h": 8, "w": 6, "x": 12, "y": 12 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "1 - (android_memory_bytes{device=~\"$device\",type=\"memavailable\"} / on(device) android_memory_bytes{device=~\"$device\",type=\"memtotal\"})", "legendFormat": "{{device}}" }],
+        "fieldConfig": {
+          "defaults": {
+            "unit": "percentunit", "min": 0, "max": 1,
+            "thresholds": { "mode": "absolute", "steps": [{ "value": null, "color": "green" }, { "value": 0.7, "color": "yellow" }, { "value": 0.9, "color": "red" }] }
+          }
+        }
+      },
+      {
+        "title": "Disk Usage",
+        "type": "gauge",
+        "gridPos": { "h": 8, "w": 6, "x": 18, "y": 12 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_disk_bytes_used{device=~\"$device\"} / on(device) android_disk_bytes_total{device=~\"$device\"}", "legendFormat": "{{device}}" }],
+        "fieldConfig": {
+          "defaults": {
+            "unit": "percentunit", "min": 0, "max": 1,
+            "thresholds": { "mode": "absolute", "steps": [{ "value": null, "color": "green" }, { "value": 0.7, "color": "yellow" }, { "value": 0.9, "color": "red" }] }
+          }
+        }
+      },
+      {
+        "title": "Network Traffic (RX)",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "rate(android_network_receive_bytes_total{device=~\"$device\"}[1m])", "legendFormat": "{{device}} {{interface}} rx" }
+        ],
+        "fieldConfig": { "defaults": { "unit": "Bps", "custom": { "fillOpacity": 20 } } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "Network Traffic (TX)",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "rate(android_network_transmit_bytes_total{device=~\"$device\"}[1m])", "legendFormat": "{{device}} {{interface}} tx" }
+        ],
+        "fieldConfig": { "defaults": { "unit": "Bps", "custom": { "fillOpacity": 20 } } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "Temperatures",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "android_temperature_celsius{device=~\"$device\"}", "legendFormat": "{{device}} {{sensor}}" },
+          { "expr": "android_battery_temperature_celsius{device=~\"$device\"}", "legendFormat": "{{device}} battery" }
+        ],
+        "fieldConfig": { "defaults": { "unit": "celsius", "custom": { "fillOpacity": 10 }, "thresholds": { "mode": "absolute", "steps": [{ "value": null, "color": "green" }, { "value": 60, "color": "yellow" }, { "value": 80, "color": "red" }] } } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "CPU Frequency",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "android_cpu_freq_mhz{device=~\"$device\"}", "legendFormat": "{{device}} cpu{{cpu}}" }
+        ],
+        "fieldConfig": { "defaults": { "unit": "rotmhz", "custom": { "fillOpacity": 10 } } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "Restarts (last 24h)",
+        "type": "stat",
+        "gridPos": { "h": 4, "w": 6, "x": 12, "y": 28 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "resets(android_uptime_seconds{device=~\"$device\"}[24h])", "legendFormat": "{{device}}" }],
+        "fieldConfig": {
+          "defaults": {
+            "thresholds": { "mode": "absolute", "steps": [{ "value": null, "color": "green" }, { "value": 1, "color": "yellow" }, { "value": 3, "color": "red" }] }
+          }
+        }
+      },
+      {
+        "title": "Boot Reason",
+        "type": "stat",
+        "gridPos": { "h": 4, "w": 6, "x": 18, "y": 28 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_boot_reason{device=~\"$device\"}", "legendFormat": "{{device}}: {{reason}}" }],
+        "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "1": { "text": "" } } }] } },
+        "options": { "textMode": "name", "colorMode": "background_fixed" }
+      },
+      {
+        "title": "Uptime History",
+        "description": "Drops in uptime indicate restarts. Hover to see exact times.",
+        "type": "timeseries",
+        "gridPos": { "h": 8, "w": 24, "x": 0, "y": 32 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          { "expr": "android_uptime_seconds{device=~\"$device\"}", "legendFormat": "{{device}}" }
+        ],
+        "fieldConfig": { "defaults": { "unit": "dtdurations", "custom": { "fillOpacity": 10 } } },
+        "options": { "tooltip": { "mode": "multi" } }
+      },
+      {
+        "title": "Wake/Sleep History",
+        "type": "state-timeline",
+        "gridPos": { "h": 6, "w": 24, "x": 0, "y": 40 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_awake{device=~\"$device\"}", "legendFormat": "{{device}}" }],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              { "type": "value", "options": { "0": { "text": "Asleep", "color": "#555" }, "1": { "text": "Awake", "color": "green" } } }
+            ]
+          }
+        }
+      }
+    ],
+    "schemaVersion": 39
+  },
+  "overwrite": true
+}

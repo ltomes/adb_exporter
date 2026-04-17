@@ -1,0 +1,40 @@
+# ADB keys — never commit
+keys/
+*.pem
+*.key
+adbkey
+adbkey.pub
+
+# Runtime state
+logs/
+*.log
+
+# Local env / compose overrides
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+docker-compose.override.yaml
+
+# Secrets
+secrets/
+*.secret
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Local planning / scratch notes — not for publication
+.migration/
+.claude/
+.scratch/
+NOTES.local.md

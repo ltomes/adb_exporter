@@ -1,0 +1,51 @@
+# Starter alert rules for adb_exporter.
+# Load via `rule_files: ['/etc/prometheus/rules/adb_exporter.yml']` in
+# prometheus.yml. Tune thresholds to your fleet.
+
+groups:
+  - name: adb_exporter
+    interval: 30s
+    rules:
+      - alert: AndroidDeviceDown
+        expr: android_up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Android device {{ $labels.device }} unreachable"
+          description: "No successful ADB scrape for 5m (host {{ $labels.host }})."
+
+      - alert: AndroidBatteryLow
+        expr: android_battery_level < 15 and android_battery_status != 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.device }} battery below 15% and not charging"
+          description: "Battery level {{ $value }}%."
+
+      - alert: AndroidThermalCritical
+        expr: max by (device) (android_temperature_celsius) > 75
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.device }} running hot"
+          description: "Peak sensor {{ $value }}°C sustained 5m — throttling likely."
+
+      - alert: AndroidUnexpectedReboot
+        expr: changes(android_boot_id[10m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.device }} rebooted"
+          description: "boot_id changed within the last 10m."
+
+      - alert: AndroidDiskFull
+        expr: (android_disk_bytes_available / android_disk_bytes_total) < 0.05
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.device }} /data < 5% free"
+          description: "{{ $value | humanizePercentage }} free on {{ $labels.mount }}."
