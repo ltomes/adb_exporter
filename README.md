@@ -98,9 +98,13 @@ All configuration is via environment variables (see `.env.example` for full desc
 | `LISTEN_PORT` | `9101` | Metrics port inside the container |
 | `HOST_PORT` | `9101` | Port published on the host (compose only) |
 | `SCRAPE_TIMEOUT` | `10` | Per-scrape timeout, seconds |
+| `LOG_LEVEL` | `INFO` | Exporter log verbosity — `DEBUG` for ADB troubleshooting |
 | `LOG_DRAIN` | `false` | Global default for shipping logcat to Loki |
 | `LOG_DRAIN_POLL_INTERVAL` | `60` | Seconds between log drains |
 | `LOKI_URL` | `http://loki:3100` | Loki push base URL |
+| `LOKI_TENANT_ID` | *(unset)* | Sets `X-Scope-OrgID` for multi-tenant Loki / Grafana Cloud |
+| `LOKI_BASIC_AUTH` | *(unset)* | `user:password` for HTTP basic auth |
+| `LOKI_BEARER_TOKEN` | *(unset)* | Bearer token; takes precedence over basic auth |
 
 The fifth field of each `ADB_DEVICES` entry (`drain`) overrides `LOG_DRAIN` per device.
 
@@ -113,6 +117,24 @@ When `LOG_DRAIN=true`, the exporter periodically calls `logcat -d` for the `cras
 ```
 
 No log files are written to disk.
+
+### Enabling the drain
+
+```bash
+# 1. Flip the flag (or set the 5th field per-device in ADB_DEVICES).
+LOG_DRAIN=true
+LOKI_URL=http://loki:3100
+```
+
+For **Grafana Cloud** or any **multi-tenant Loki**, also set `LOKI_TENANT_ID` and one of `LOKI_BEARER_TOKEN` / `LOKI_BASIC_AUTH`:
+
+```bash
+LOKI_URL=https://logs-prod-us-central1.grafana.net
+LOKI_TENANT_ID=123456
+LOKI_BASIC_AUTH=123456:glc_eyJ...   # Grafana Cloud uses instance-id:api-key
+```
+
+Bearer takes precedence over basic auth if both are set. Restart the container after changing these; the drain loop will log `Log drain enabled: poll=60s, loki=...` on boot.
 
 ## Grafana dashboard
 

@@ -6,17 +6,23 @@ for Prometheus to scrape. No APK install needed on the devices.
 Features:
   - CPU, memory, disk, network, battery, load average metrics
   - Wake/sleep state, foreground app, boot reason tracking
-  - Optional: persistent kernel error log drain (dmesg errors saved to disk)
+  - Optional: ship logcat (crash / boot / error) to Loki; no log files
+    are written to disk
 """
 
 import asyncio
+import base64
 import logging
 import os
 import re
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+_LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, _LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)s %(message)s",
+)
 _LOGGER = logging.getLogger(__name__)
 
 # Config from environment
@@ -28,6 +34,22 @@ SCRAPE_TIMEOUT = int(os.environ.get("SCRAPE_TIMEOUT", "10"))
 LOG_DRAIN_ENABLED = os.environ.get("LOG_DRAIN", "false").lower() in ("true", "1", "yes")
 LOG_DRAIN_POLL_INTERVAL = int(os.environ.get("LOG_DRAIN_POLL_INTERVAL", "60"))  # seconds
 LOKI_URL = os.environ.get("LOKI_URL", "http://loki:3100")  # Loki push endpoint
+LOKI_TENANT_ID = os.environ.get("LOKI_TENANT_ID", "")  # multi-tenant Loki / Grafana Cloud
+LOKI_BASIC_AUTH = os.environ.get("LOKI_BASIC_AUTH", "")  # "user:password"
+LOKI_BEARER_TOKEN = os.environ.get("LOKI_BEARER_TOKEN", "")  # mutually exclusive with basic auth
+
+
+def _loki_headers() -> dict[str, str]:
+    """Build headers for Loki push requests from configured auth env."""
+    headers = {"Content-Type": "application/json"}
+    if LOKI_TENANT_ID:
+        headers["X-Scope-OrgID"] = LOKI_TENANT_ID
+    if LOKI_BEARER_TOKEN:
+        headers["Authorization"] = f"Bearer {LOKI_BEARER_TOKEN}"
+    elif LOKI_BASIC_AUTH:
+        encoded = base64.b64encode(LOKI_BASIC_AUTH.encode()).decode()
+        headers["Authorization"] = f"Basic {encoded}"
+    return headers
 
 
 _LABEL_TRANS = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": " ", "\r": " "})
@@ -439,10 +461,7 @@ class AdbDeviceCollector:
         url = f"{loki_url}/loki/api/v1/push"
 
         try:
-            req = urllib.request.Request(
-                url, data=payload,
-                headers={"Content-Type": "application/json"},
-            )
+            req = urllib.request.Request(url, data=payload, headers=_loki_headers())
             urllib.request.urlopen(req, timeout=5)
             total = sum(len(s["values"]) for s in streams)
             _LOGGER.debug("Pushed %d log lines from %s to Loki", total, self.name)
