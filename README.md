@@ -17,7 +17,7 @@ Each metric is labeled with `device="<name>"` (and `host="<ip>"` where useful):
 | `android_memory_bytes{type}` | `/proc/meminfo` |
 | `android_disk_bytes_{total,used,available}{mount}` | `df /data` |
 | `android_network_{receive,transmit}_{bytes,packets}_total{interface}` | `/proc/net/dev` |
-| `android_battery_level`, `_temperature_celsius`, `_voltage_mv`, `_status` | `dumpsys battery` |
+| `android_battery_level`, `_temperature_celsius`, `_voltage_mv`, `_status`, `_health` | `dumpsys battery` |
 | `android_temperature_celsius{sensor}`, `android_thermal_status{sensor}`, `android_cooling_device{name}` | `dumpsys thermalservice` |
 | `android_uptime_seconds`, `android_awake`, `android_foreground_app{package}` | `/proc/uptime`, `dumpsys power`, `dumpsys activity` |
 | `android_boot_reason{reason}`, `android_boot_id{boot_id}` | `getprop`, `/proc/sys/kernel/random/boot_id` |
@@ -126,7 +126,14 @@ LOG_DRAIN=true
 LOKI_URL=http://loki:3100
 ```
 
-For **Grafana Cloud** or any **multi-tenant Loki**, also set `LOKI_TENANT_ID` and one of `LOKI_BEARER_TOKEN` / `LOKI_BASIC_AUTH`:
+For **self-hosted Loki with `auth_enabled: true`** (which only enforces header presence, not credentials), `LOKI_TENANT_ID` alone is enough:
+
+```bash
+LOKI_URL=http://loki:3100
+LOKI_TENANT_ID=homelab
+```
+
+For **Grafana Cloud** or any Loki fronted by a reverse proxy that requires real auth, also set one of `LOKI_BEARER_TOKEN` / `LOKI_BASIC_AUTH`:
 
 ```bash
 LOKI_URL=https://logs-prod-us-central1.grafana.net
@@ -134,7 +141,7 @@ LOKI_TENANT_ID=123456
 LOKI_BASIC_AUTH=123456:glc_eyJ...   # Grafana Cloud uses instance-id:api-key
 ```
 
-Bearer takes precedence over basic auth if both are set. Restart the container after changing these; the drain loop will log `Log drain enabled: poll=60s, loki=...` on boot.
+Bearer takes precedence over basic auth if both are set. Restart the container after changing these; the drain loop will log `Log drain enabled: poll=60s, loki=...` on boot. Set `LOG_LEVEL=DEBUG` to see per-cycle `Pushed N log lines` confirmations.
 
 ## Grafana dashboard
 
