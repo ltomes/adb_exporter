@@ -4,6 +4,8 @@ A Prometheus exporter that scrapes Android devices over ADB TCP and exposes syst
 
 Optionally ships per-device logcat (crash / boot / error streams) to Loki.
 
+![Android Devices (ADB) Grafana dashboard](examples/grafana/grafana-dashboard.png)
+
 ## Metrics exposed
 
 Each metric is labeled with `device="<name>"` (and `host="<ip>"` where useful):
@@ -117,6 +119,8 @@ When `LOG_DRAIN=true`, the exporter periodically calls `logcat -d` for the `cras
 ```
 
 No log files are written to disk.
+
+![Exporter logs visible in Grafana Logs Explorer](examples/grafana/grafana-logs.png)
 
 ### Enabling the drain
 
