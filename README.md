@@ -111,6 +111,10 @@ All configuration is via environment variables (see `.env.example` for full desc
 | `LOKI_TENANT_ID` | *(unset)* | Sets `X-Scope-OrgID` for multi-tenant Loki / Grafana Cloud |
 | `LOKI_BASIC_AUTH` | *(unset)* | `user:password` for HTTP basic auth |
 | `LOKI_BEARER_TOKEN` | *(unset)* | Bearer token; takes precedence over basic auth |
+| `LOKI_PUSH_TIMEOUT` | `5` | Seconds; bounds the blocking urlopen call inside the drain coroutine |
+| `LOGCAT_TAIL_CRASH` | `200` | Per-poll cap on lines from the `crash` buffer |
+| `LOGCAT_TAIL_BOOT` | `50` | Per-poll cap on `boot_progress_start` events |
+| `LOGCAT_TAIL_ERROR` | `200` | Per-poll cap on the main error buffer; raise on busy devices |
 
 The fifth field of each `ADB_DEVICES` entry (`drain`) overrides `LOG_DRAIN` per device.
 
@@ -149,7 +153,25 @@ LOKI_TENANT_ID=123456
 LOKI_BASIC_AUTH=123456:glc_eyJ...   # Grafana Cloud uses instance-id:api-key
 ```
 
-Bearer takes precedence over basic auth if both are set. Restart the container after changing these; the drain loop will log `Log drain enabled: poll=60s, loki=...` on boot. Set `LOG_LEVEL=DEBUG` to see per-cycle `Pushed N log lines` confirmations.
+Bearer takes precedence over basic auth if both are set. Restart the container after changing these; the drain loop will log `Log drain enabled: poll=60s, loki=...` on boot, then `Pushed N log lines from <device> to Loki` per successful cycle.
+
+### Alerting on a dead drain
+
+The drain task is a fire-and-forget asyncio coroutine — if every push starts failing or the loop dies, the metrics endpoint stays healthy and nothing else surfaces the problem. Two signals make it observable:
+
+```promql
+# Drain hasn't pushed in over 5 minutes for at least one device.
+time() - android_log_drain_last_success_timestamp > 300
+
+# Drain task never pushed at all (metric stuck at 0 since boot).
+android_log_drain_last_success_timestamp == 0 and android_uptime_seconds > 300
+```
+
+The first catches "loop alive but every push failing"; the second catches "loop never started or died at startup."
+
+### Tuning per-poll line caps
+
+The drain pulls the last N lines from each logcat buffer per cycle (defaults: 200 / 50 / 200) and dedupes against the last-seen line in process. If a busy device generates more than `LOGCAT_TAIL_ERROR` errors in a single `LOG_DRAIN_POLL_INTERVAL`, lines older than the cap will be missed. Raise `LOGCAT_TAIL_ERROR` rather than shortening the poll interval — dedup is free, but more frequent polling is not.
 
 ## Grafana dashboard
 
@@ -173,6 +195,24 @@ Bake the dashboard with that fixed UID and place it where the provider points:
 ```bash
 sed 's/PROMETHEUS_DS_UID/prometheus/g' dashboard.json > /var/lib/grafana/dashboards/adb_exporter.json
 ```
+
+## Development
+
+Tests run inside a throwaway `python:3.11-slim` container so no host Python is required:
+
+```bash
+just test
+```
+
+Or directly:
+
+```bash
+docker run --rm -v "$PWD:/app" -w /app python:3.11-slim sh -c '\
+  pip install -q pytest pycryptodome aiofiles "async_timeout>=5,<6" "adb-shell[async]>=0.4.4,<0.5" && \
+  python -m pytest -v'
+```
+
+The suite (`test_exporter.py`) focuses on the log drain pipeline — dedup, payload shape, Loki failure modes, loop resilience, liveness metric — because that's where silent failure modes live. CI runs the same suite before each image build. See `CLAUDE.md` for the engineering patterns this repo enforces.
 
 ## Security notes
 
