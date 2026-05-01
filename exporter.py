@@ -167,7 +167,7 @@ class AdbDeviceCollector:
             "echo '---SEP---'; "
             "cat /proc/sys/kernel/random/boot_id 2>/dev/null; "
             "echo '---SEP---'; "
-            "dumpsys thermalservice 2>/dev/null | grep -E 'Temperature\\{|CoolingDevice\\{'; "
+            "dumpsys thermalservice 2>/dev/null; "
             "echo '---SEP---'; "
             "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null"
         )
@@ -246,30 +246,29 @@ class AdbDeviceCollector:
         return []
 
     def _parse_battery(self, dev: str, text: str) -> list[str]:
+        # Match only lines starting with the exact key — `dumpsys battery`
+        # also emits `Max charging voltage:` etc. which collided with voltage:.
+        fields = {
+            "level": ("android_battery_level", None),
+            "temperature": ("android_battery_temperature_celsius", lambda v: int(v) / 10.0),
+            "voltage": ("android_battery_voltage_mv", None),
+            "status": ("android_battery_status", None),
+            "health": ("android_battery_health", None),
+        }
+        seen: set[str] = set()
         lines = []
-        for line in text.split("\n"):
-            line = line.strip()
-            if "level:" in line:
-                m = re.search(r"level:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_level{{device="{dev}"}} {m.group(1)}')
-            elif "temperature:" in line:
-                m = re.search(r"temperature:\s*(\d+)", line)
-                if m:
-                    temp_c = int(m.group(1)) / 10.0
-                    lines.append(f'android_battery_temperature_celsius{{device="{dev}"}} {temp_c}')
-            elif "voltage:" in line:
-                m = re.search(r"voltage:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_voltage_mv{{device="{dev}"}} {m.group(1)}')
-            elif "status:" in line:
-                m = re.search(r"status:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_status{{device="{dev}"}} {m.group(1)}')
-            elif "health:" in line:
-                m = re.search(r"health:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_health{{device="{dev}"}} {m.group(1)}')
+        for raw in text.split("\n"):
+            line = raw.strip()
+            m = re.match(r"(\w+):\s*(\d+)$", line)
+            if not m:
+                continue
+            key, val = m.group(1), m.group(2)
+            if key not in fields or key in seen:
+                continue
+            seen.add(key)
+            metric, xform = fields[key]
+            out = xform(val) if xform else val
+            lines.append(f'{metric}{{device="{dev}"}} {out}')
         return lines
 
     def _parse_disk(self, dev: str, text: str) -> list[str]:
@@ -343,41 +342,54 @@ class AdbDeviceCollector:
     def _parse_thermal(self, dev: str, text: str) -> list[str]:
         """Parse thermalservice dump for Temperature and CoolingDevice entries.
 
-        Temperature{mValue=47.5, mType=0, mName=CPU0, mStatus=0}
-        CoolingDevice{mValue=0, mType=0, mName=FAN}
+        dumpsys thermalservice emits two Temperature sections:
+          "Cached temperatures:"           -> stale/last-broadcast values
+          "Current temperatures from HAL:" -> live HAL readings  <-- use this
+        And a "Current cooling devices from HAL:" section for CoolingDevice.
+        Only emit metrics from the live-HAL sections.
         """
         lines = []
+        section = None  # "temp" | "cool" | None
         for line in text.split("\n"):
-            line = line.strip()
-            # Temperature entries
-            m = re.search(
-                r"Temperature\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+),\s*mStatus=(\d+)\}",
-                line,
-            )
-            if m:
-                value = float(m.group(1))
-                name = _sanitize_label(m.group(3).lower())
-                status = int(m.group(4))
-                if value != 0.0:  # skip zeroed-out sensors
-                    lines.append(
-                        f'android_temperature_celsius{{device="{dev}",sensor="{name}"}} {value}'
-                    )
-                    lines.append(
-                        f'android_thermal_status{{device="{dev}",sensor="{name}"}} {status}'
-                    )
+            stripped = line.strip()
+            if stripped.startswith("Current temperatures from HAL"):
+                section = "temp"
+                continue
+            if stripped.startswith("Current cooling devices from HAL"):
+                section = "cool"
+                continue
+            # Any other header-style line (non-indented, ends with ':') resets.
+            if stripped.endswith(":") and not line.startswith(("\t", " ")):
+                section = None
                 continue
 
-            # Cooling device entries
-            m = re.search(
-                r"CoolingDevice\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+)\}",
-                line,
-            )
-            if m:
-                value = float(m.group(1))
-                name = _sanitize_label(m.group(3).lower())
-                lines.append(
-                    f'android_cooling_device{{device="{dev}",name="{name}"}} {value}'
+            if section == "temp":
+                m = re.search(
+                    r"Temperature\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+),\s*mStatus=(\d+)\}",
+                    stripped,
                 )
+                if m:
+                    value = float(m.group(1))
+                    name = _sanitize_label(m.group(3).lower())
+                    status = int(m.group(4))
+                    if value != 0.0:
+                        lines.append(
+                            f'android_temperature_celsius{{device="{dev}",sensor="{name}"}} {value}'
+                        )
+                        lines.append(
+                            f'android_thermal_status{{device="{dev}",sensor="{name}"}} {status}'
+                        )
+            elif section == "cool":
+                m = re.search(
+                    r"CoolingDevice\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+)\}",
+                    stripped,
+                )
+                if m:
+                    value = float(m.group(1))
+                    name = _sanitize_label(m.group(3).lower())
+                    lines.append(
+                        f'android_cooling_device{{device="{dev}",name="{name}"}} {value}'
+                    )
         return lines
 
     def _parse_cpu_freq(self, dev: str, text: str) -> list[str]:
