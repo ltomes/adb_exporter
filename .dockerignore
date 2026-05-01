@@ -33,3 +33,8 @@ dashboard.json
 .claude/
 .scratch/
 .github/
+test_exporter.py
+justfile
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
