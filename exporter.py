@@ -37,6 +37,14 @@ LOKI_URL = os.environ.get("LOKI_URL", "http://loki:3100")  # Loki push endpoint
 LOKI_TENANT_ID = os.environ.get("LOKI_TENANT_ID", "")  # multi-tenant Loki / Grafana Cloud
 LOKI_BASIC_AUTH = os.environ.get("LOKI_BASIC_AUTH", "")  # "user:password"
 LOKI_BEARER_TOKEN = os.environ.get("LOKI_BEARER_TOKEN", "")  # mutually exclusive with basic auth
+LOKI_PUSH_TIMEOUT = float(os.environ.get("LOKI_PUSH_TIMEOUT", "5"))  # seconds; bounds the blocking urlopen call
+
+# Per-poll cap on lines pulled from each logcat buffer. Crash and event buffers are
+# sparse; main error buffer is high-volume — tune per device traffic. In-process
+# dedup means raising these only costs memory on the device->wire hop.
+LOGCAT_TAIL_CRASH = int(os.environ.get("LOGCAT_TAIL_CRASH", "200"))
+LOGCAT_TAIL_BOOT = int(os.environ.get("LOGCAT_TAIL_BOOT", "50"))
+LOGCAT_TAIL_ERROR = int(os.environ.get("LOGCAT_TAIL_ERROR", "200"))
 
 
 def _loki_headers() -> dict[str, str]:
@@ -109,6 +117,8 @@ class AdbDeviceCollector:
         self._device = None
         self._connected = False
         self._last_dmesg_ts: float = 0.0
+        self._last_log_line: dict[str, str | None] = {}
+        self._last_drain_success_ts: float = 0.0
 
     async def connect(self) -> bool:
         try:
@@ -167,7 +177,7 @@ class AdbDeviceCollector:
             "echo '---SEP---'; "
             "cat /proc/sys/kernel/random/boot_id 2>/dev/null; "
             "echo '---SEP---'; "
-            "dumpsys thermalservice 2>/dev/null | grep -E 'Temperature\\{|CoolingDevice\\{'; "
+            "dumpsys thermalservice 2>/dev/null; "
             "echo '---SEP---'; "
             "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null"
         )
@@ -210,6 +220,13 @@ class AdbDeviceCollector:
         if len(parts) > 12:
             lines.extend(self._parse_cpu_freq(dev, parts[12].strip()))
 
+        # Log drain liveness — alert on staleness via Prometheus.
+        if self.drain_enabled:
+            lines.append(
+                f'android_log_drain_last_success_timestamp{{device="{dev}"}} '
+                f'{self._last_drain_success_ts}'
+            )
+
         return "\n".join(lines) + "\n"
 
     def _up_metric(self, value: int) -> str:
@@ -246,30 +263,29 @@ class AdbDeviceCollector:
         return []
 
     def _parse_battery(self, dev: str, text: str) -> list[str]:
+        # Match only lines starting with the exact key — `dumpsys battery`
+        # also emits `Max charging voltage:` etc. which collided with voltage:.
+        fields = {
+            "level": ("android_battery_level", None),
+            "temperature": ("android_battery_temperature_celsius", lambda v: int(v) / 10.0),
+            "voltage": ("android_battery_voltage_mv", None),
+            "status": ("android_battery_status", None),
+            "health": ("android_battery_health", None),
+        }
+        seen: set[str] = set()
         lines = []
-        for line in text.split("\n"):
-            line = line.strip()
-            if "level:" in line:
-                m = re.search(r"level:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_level{{device="{dev}"}} {m.group(1)}')
-            elif "temperature:" in line:
-                m = re.search(r"temperature:\s*(\d+)", line)
-                if m:
-                    temp_c = int(m.group(1)) / 10.0
-                    lines.append(f'android_battery_temperature_celsius{{device="{dev}"}} {temp_c}')
-            elif "voltage:" in line:
-                m = re.search(r"voltage:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_voltage_mv{{device="{dev}"}} {m.group(1)}')
-            elif "status:" in line:
-                m = re.search(r"status:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_status{{device="{dev}"}} {m.group(1)}')
-            elif "health:" in line:
-                m = re.search(r"health:\s*(\d+)", line)
-                if m:
-                    lines.append(f'android_battery_health{{device="{dev}"}} {m.group(1)}')
+        for raw in text.split("\n"):
+            line = raw.strip()
+            m = re.match(r"(\w+):\s*(\d+)$", line)
+            if not m:
+                continue
+            key, val = m.group(1), m.group(2)
+            if key not in fields or key in seen:
+                continue
+            seen.add(key)
+            metric, xform = fields[key]
+            out = xform(val) if xform else val
+            lines.append(f'{metric}{{device="{dev}"}} {out}')
         return lines
 
     def _parse_disk(self, dev: str, text: str) -> list[str]:
@@ -343,41 +359,54 @@ class AdbDeviceCollector:
     def _parse_thermal(self, dev: str, text: str) -> list[str]:
         """Parse thermalservice dump for Temperature and CoolingDevice entries.
 
-        Temperature{mValue=47.5, mType=0, mName=CPU0, mStatus=0}
-        CoolingDevice{mValue=0, mType=0, mName=FAN}
+        dumpsys thermalservice emits two Temperature sections:
+          "Cached temperatures:"           -> stale/last-broadcast values
+          "Current temperatures from HAL:" -> live HAL readings  <-- use this
+        And a "Current cooling devices from HAL:" section for CoolingDevice.
+        Only emit metrics from the live-HAL sections.
         """
         lines = []
+        section = None  # "temp" | "cool" | None
         for line in text.split("\n"):
-            line = line.strip()
-            # Temperature entries
-            m = re.search(
-                r"Temperature\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+),\s*mStatus=(\d+)\}",
-                line,
-            )
-            if m:
-                value = float(m.group(1))
-                name = _sanitize_label(m.group(3).lower())
-                status = int(m.group(4))
-                if value != 0.0:  # skip zeroed-out sensors
-                    lines.append(
-                        f'android_temperature_celsius{{device="{dev}",sensor="{name}"}} {value}'
-                    )
-                    lines.append(
-                        f'android_thermal_status{{device="{dev}",sensor="{name}"}} {status}'
-                    )
+            stripped = line.strip()
+            if stripped.startswith("Current temperatures from HAL"):
+                section = "temp"
+                continue
+            if stripped.startswith("Current cooling devices from HAL"):
+                section = "cool"
+                continue
+            # Any other header-style line (non-indented, ends with ':') resets.
+            if stripped.endswith(":") and not line.startswith(("\t", " ")):
+                section = None
                 continue
 
-            # Cooling device entries
-            m = re.search(
-                r"CoolingDevice\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+)\}",
-                line,
-            )
-            if m:
-                value = float(m.group(1))
-                name = _sanitize_label(m.group(3).lower())
-                lines.append(
-                    f'android_cooling_device{{device="{dev}",name="{name}"}} {value}'
+            if section == "temp":
+                m = re.search(
+                    r"Temperature\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+),\s*mStatus=(\d+)\}",
+                    stripped,
                 )
+                if m:
+                    value = float(m.group(1))
+                    name = _sanitize_label(m.group(3).lower())
+                    status = int(m.group(4))
+                    if value != 0.0:
+                        lines.append(
+                            f'android_temperature_celsius{{device="{dev}",sensor="{name}"}} {value}'
+                        )
+                        lines.append(
+                            f'android_thermal_status{{device="{dev}",sensor="{name}"}} {status}'
+                        )
+            elif section == "cool":
+                m = re.search(
+                    r"CoolingDevice\{mValue=([\d.]+),\s*mType=(\d+),\s*mName=(\w+)\}",
+                    stripped,
+                )
+                if m:
+                    value = float(m.group(1))
+                    name = _sanitize_label(m.group(3).lower())
+                    lines.append(
+                        f'android_cooling_device{{device="{dev}",name="{name}"}} {value}'
+                    )
         return lines
 
     def _parse_cpu_freq(self, dev: str, text: str) -> list[str]:
@@ -401,31 +430,31 @@ class AdbDeviceCollector:
 
         Each log category (crash, boot, error) is sent as a separate stream
         with labels {job="adb_exporter", device="<name>", category="<type>"}.
+
+        Uses logcat's count-based tail (`-T N`) rather than timestamp-based (`-t TS`)
+        because the latter requires the exporter and device clocks to share a timezone,
+        and silently returns zero lines when they don't. We dedupe across polls by
+        remembering the last line seen per category.
         """
         if not self.drain_enabled:
             return
 
-        if self._last_dmesg_ts > 0:
-            ts_str = time.strftime("%m-%d %H:%M:%S.000", time.localtime(self._last_dmesg_ts))
-            time_flag = f'-t "{ts_str}"'
-        else:
-            time_flag = "-t 50"
-
+        # logcat -T N = last N entries from the buffer. Per-poll caps are tunable
+        # via env (see LOGCAT_TAIL_*); in-process dedup is against last-seen marker.
         cmd = (
-            f'logcat -d -b crash {time_flag} 2>/dev/null; '
+            f'logcat -d -b crash -T {LOGCAT_TAIL_CRASH} 2>/dev/null; '
             f'echo "---LOGCAT_SEP---"; '
-            f'logcat -d -b events -s "boot_progress_start" {time_flag} 2>/dev/null; '
+            f'logcat -d -b events -s "boot_progress_start" -T {LOGCAT_TAIL_BOOT} 2>/dev/null; '
             f'echo "---LOGCAT_SEP---"; '
-            f'logcat -d *:E {time_flag} 2>/dev/null | tail -100'
+            f'logcat -d -T {LOGCAT_TAIL_ERROR} *:E 2>/dev/null'
         )
 
         result = await self._shell(cmd)
         if not result:
+            _LOGGER.debug("drain %s: empty shell result", self.name)
             return
 
-        self._last_dmesg_ts = time.time()
         parts = result.split("---LOGCAT_SEP---")
-
         categories = [
             ("crash", parts[0].strip() if len(parts) > 0 else ""),
             ("boot", parts[1].strip() if len(parts) > 1 else ""),
@@ -437,6 +466,18 @@ class AdbDeviceCollector:
 
         for category, text in categories:
             lines = [l.strip() for l in text.split("\n") if l.strip() and not l.startswith("---")]
+            if not lines:
+                continue
+
+            # Dedup against last line seen for this category. If marker is in the new
+            # batch, send only what comes after it; otherwise send everything (rotation
+            # or first run). Always update the marker to the newest line.
+            last_seen = self._last_log_line.get(category)
+            if last_seen and last_seen in lines:
+                idx = len(lines) - 1 - lines[::-1].index(last_seen)
+                lines = lines[idx + 1:]
+            self._last_log_line[category] = (lines or [last_seen])[-1] if (lines or last_seen) else None
+
             if not lines:
                 continue
 
@@ -452,9 +493,9 @@ class AdbDeviceCollector:
             })
 
         if not streams:
+            _LOGGER.debug("drain %s: no new lines since last poll", self.name)
             return
 
-        # Push to Loki
         import json
         import urllib.request
         payload = json.dumps({"streams": streams}).encode()
@@ -462,9 +503,21 @@ class AdbDeviceCollector:
 
         try:
             req = urllib.request.Request(url, data=payload, headers=_loki_headers())
-            urllib.request.urlopen(req, timeout=5)
+            with urllib.request.urlopen(req, timeout=LOKI_PUSH_TIMEOUT) as resp:
+                status = resp.status
             total = sum(len(s["values"]) for s in streams)
-            _LOGGER.debug("Pushed %d log lines from %s to Loki", total, self.name)
+            if status >= 300:
+                _LOGGER.warning("Loki push %s returned HTTP %d (%d lines dropped)", self.name, status, total)
+            else:
+                self._last_drain_success_ts = time.time()
+                _LOGGER.info("Pushed %d log lines from %s to Loki", total, self.name)
+        except urllib.error.HTTPError as err:
+            body = ""
+            try:
+                body = err.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            _LOGGER.warning("Loki push %s HTTP %s: %s", self.name, err.code, body)
         except Exception as err:
             _LOGGER.warning("Failed to push logs for %s to Loki: %s", self.name, err)
 
@@ -529,14 +582,28 @@ class MetricsHandler(BaseHTTPRequestHandler):
 
 
 async def _log_drain_loop():
-    """Periodically drain error/crash logs from all devices to Loki."""
+    """Periodically drain error/crash logs from all devices to Loki.
+
+    Each iteration is wrapped in try/except. The drain task is launched via
+    ``run_coroutine_threadsafe`` and nobody awaits its future, so an unhandled
+    exception would otherwise kill the task silently — the metrics endpoint
+    keeps working, but logs stop flowing with no warning. The
+    ``android_log_drain_last_success_timestamp`` metric closes the loop:
+    alert on staleness to catch the case where the loop is alive but
+    every push is failing.
+    """
     _LOGGER.info(
         "Log drain enabled: poll=%ds, loki=%s (per-device labeled streams)",
         LOG_DRAIN_POLL_INTERVAL, LOKI_URL,
     )
     while True:
-        await asyncio.sleep(LOG_DRAIN_POLL_INTERVAL)
-        await _collector.drain_all_logs(LOKI_URL)
+        try:
+            await asyncio.sleep(LOG_DRAIN_POLL_INTERVAL)
+            await _collector.drain_all_logs(LOKI_URL)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("Log drain loop iteration crashed; continuing")
 
 
 def main():
