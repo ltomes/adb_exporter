@@ -41,3 +41,8 @@ venv/
 .claude/
 .scratch/
 NOTES.local.md
+
+# Dashboard backups (filenames may include SA token names; contents may
+# embed instance-specific datasource UIDs). See CLAUDE.md → "Updating an
+# existing Grafana dashboard" for the workflow that writes here.
+.dashboard-backups/

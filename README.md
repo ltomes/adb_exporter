@@ -27,6 +27,8 @@ Each metric is labeled with `device="<name>"` (and `host="<ip>"` where useful):
 | `android_temperature_celsius{sensor}`, `android_thermal_status{sensor}`, `android_cooling_device{name}` | `dumpsys thermalservice` |
 | `android_uptime_seconds`, `android_awake`, `android_foreground_app{package}` | `/proc/uptime`, `dumpsys power`, `dumpsys activity` |
 | `android_boot_reason{reason}`, `android_boot_id{boot_id}` | `getprop`, `/proc/sys/kernel/random/boot_id` |
+| `android_kernel_log_available` | capability probe of `logcat -b kernel` |
+| `android_log_drain_last_success_timestamp` | drain liveness; only when `LOG_DRAIN=true` |
 
 ## Quickstart
 
@@ -115,6 +117,7 @@ All configuration is via environment variables (see `.env.example` for full desc
 | `LOGCAT_TAIL_CRASH` | `200` | Per-poll cap on lines from the `crash` buffer |
 | `LOGCAT_TAIL_BOOT` | `50` | Per-poll cap on `boot_progress_start` events |
 | `LOGCAT_TAIL_ERROR` | `200` | Per-poll cap on the main error buffer; raise on busy devices |
+| `LOGCAT_TAIL_KERNEL` | `200` | Per-poll cap on the `kernel` buffer; only drained on devices where the capability probe found it readable |
 
 The fifth field of each `ADB_DEVICES` entry (`drain`) overrides `LOG_DRAIN` per device.
 
@@ -123,8 +126,10 @@ The fifth field of each `ADB_DEVICES` entry (`drain`) overrides `LOG_DRAIN` per 
 When `LOG_DRAIN=true`, the exporter periodically calls `logcat -d` for the `crash` and `events` (`boot_progress_start`) buffers and the most recent 100 error lines, then pushes them to Loki as separate streams labeled:
 
 ```
-{job="adb_exporter", device="<name>", host="<ip>", category="crash|boot|error"}
+{job="adb_exporter", device="<name>", host="<ip>", category="crash|boot|error|kernel"}
 ```
+
+The `kernel` category is only present for devices whose capability probe found `logcat -b kernel` readable to the shell uid — see [Kernel-log capability](#kernel-log-capability) below.
 
 No log files are written to disk.
 
@@ -171,17 +176,30 @@ The first catches "loop alive but every push failing"; the second catches "loop 
 
 ### Tuning per-poll line caps
 
-The drain pulls the last N lines from each logcat buffer per cycle (defaults: 200 / 50 / 200) and dedupes against the last-seen line in process. If a busy device generates more than `LOGCAT_TAIL_ERROR` errors in a single `LOG_DRAIN_POLL_INTERVAL`, lines older than the cap will be missed. Raise `LOGCAT_TAIL_ERROR` rather than shortening the poll interval — dedup is free, but more frequent polling is not.
+The drain pulls the last N lines from each logcat buffer per cycle (defaults: 200 / 50 / 200 / 200) and dedupes against the last-seen line in process. If a busy device generates more than `LOGCAT_TAIL_ERROR` errors in a single `LOG_DRAIN_POLL_INTERVAL`, lines older than the cap will be missed. Raise `LOGCAT_TAIL_ERROR` rather than shortening the poll interval — dedup is free, but more frequent polling is not.
+
+### Kernel-log capability
+
+Android exposes the kernel ring buffer (dmesg-equivalent) via `logcat -b kernel`. On most devices the shell uid (group `log`) can read it without root; some OEM builds disable that proxy and the buffer is empty/closed. The exporter probes each device on connect and exposes the result:
+
+```promql
+android_kernel_log_available{device="<name>"}   # 1 = drainable, 0 = closed off
+```
+
+When the probe succeeds, kernel lines are drained alongside `crash`/`boot`/`error` and shipped to Loki as `category="kernel"`. When it fails, the kernel section is omitted from the batched shell command — no extra round-trip cost on devices where it would be useless. Re-probed on every reconnect, so a device that gets a kernel/firmware update will be picked up automatically. Empirically: tested Nvidia Shield (closed) and a MediaTek-based projector (open).
+
+There is no path to kernel logs on devices that fail this probe without rooting them. eBPF doesn't bypass the requirement — `bpf()` needs `CAP_BPF` and Android SELinux confines it to system domains; eadb-style approaches still require `adb root` / Magisk / KernelSU. If a kernel-buffer-closed device is a critical signal source, rooting it is the only option.
 
 ## Grafana dashboard
 
-`dashboard.json` is a ready-to-import dashboard. Before importing, replace the placeholder datasource UID:
+`dashboard.json` is a ready-to-import dashboard. Before importing, replace the placeholder datasource UIDs — Prometheus for the metrics panels, and Loki for the Kernel Logs panel:
 
 ```bash
 sed -i 's/PROMETHEUS_DS_UID/<your-prom-datasource-uid>/g' dashboard.json
+sed -i 's/LOKI_DS_UID/<your-loki-datasource-uid>/g' dashboard.json
 ```
 
-You can find the UID at *Grafana → Connections → Data sources → (your Prometheus) → URL bar*.
+You can find each UID at *Grafana → Connections → Data sources → (your datasource) → URL bar*. The Loki UID is only consulted by the Kernel Logs panel; if you don't run Loki, leave the placeholder and Grafana will mark just that one panel as broken.
 
 ### Provisioning (optional)
 
@@ -193,7 +211,8 @@ If you run Grafana with file-based provisioning, two starter files are in [`exam
 Bake the dashboard with that fixed UID and place it where the provider points:
 
 ```bash
-sed 's/PROMETHEUS_DS_UID/prometheus/g' dashboard.json > /var/lib/grafana/dashboards/adb_exporter.json
+sed -e 's/PROMETHEUS_DS_UID/prometheus/g' -e 's/LOKI_DS_UID/loki/g' dashboard.json \
+  > /var/lib/grafana/dashboards/adb_exporter.json
 ```
 
 ## Development

@@ -56,4 +56,75 @@ The Loki log drain (`drain_logs`) runs as a periodic task on the same event loop
 
 ## Coupled files
 
-- `dashboard.json` — Grafana dashboard that queries these metrics. If you rename or add a metric, update its panel queries. The datasource UID is templated as `PROMETHEUS_DS_UID` and must be replaced on import.
+- `dashboard.json` — Grafana dashboard that queries these metrics. If you rename or add a metric, update its panel queries. Datasource UIDs are templated as `PROMETHEUS_DS_UID` and `LOKI_DS_UID`; both must be replaced on import. The Loki UID is only consumed by the *Kernel Logs* panel.
+
+## Updating an existing Grafana dashboard (operator workflow)
+
+This homelab's Grafana lives in a container named `Grafana` on the operator's LAN at `$GRAFANA_HOST:3004` (replace with your own host; not committed here). When updating `dashboard.json` against the live instance, follow this workflow exactly — the commands below are the ones that actually work in this environment, in order. Don't guess at variants.
+
+**Required from operator:** a Grafana service-account token (format `glsa_...`). Don't try `admin/admin` — it's rejected. Don't try to read it from the container env — the harness blocks that as credential exfiltration.
+
+```bash
+# Inputs you need to set once per run:
+TOKEN='glsa_...'                                  # paste from operator
+TITLE='Android Devices (ADB)'                     # exact dashboard title
+BACKUP_DIR=/mnt/disks/pooly/appdata/adb_exporter/.dashboard-backups   # gitignored
+
+# 1. Find the existing dashboard UID by title.
+UID_=$(docker exec Grafana sh -c "curl -sf -H 'Authorization: Bearer $TOKEN' \
+    'http://localhost:3000/api/search?query=$(printf %s "$TITLE" | sed 's/ /%20/g;s/(/%28/g;s/)/%29/g')'" \
+  | grep -oE '"uid":"[^"]+"' | head -1 | cut -d'"' -f4)
+echo "Existing UID: $UID_"
+
+# 2. Back up the live dashboard JSON BEFORE touching anything.
+mkdir -p "$BACKUP_DIR"
+docker exec Grafana sh -c "curl -sf -H 'Authorization: Bearer $TOKEN' \
+    http://localhost:3000/api/dashboards/uid/$UID_" \
+  > "$BACKUP_DIR/dashboard-backup-${UID_}-$(date +%s).json"
+
+# 3. Look up the datasource UIDs you'll substitute into the template.
+docker exec Grafana sh -c "curl -sf -H 'Authorization: Bearer $TOKEN' \
+    http://localhost:3000/api/datasources" \
+  > /tmp/ds.json
+docker run --rm -v /tmp/ds.json:/d.json python:3.11-slim python -c "
+import json
+for d in json.load(open('/d.json')):
+    print(f\"name={d['name']:<25} uid={d['uid']:<40} type={d['type']}\")"
+
+# 4. Build the POST payload on the host, substitute UIDs, inject the existing
+#    UID so Grafana updates IN PLACE rather than creating a duplicate.
+PROM='<prometheus-uid-from-step-3>'
+LOKI='<loki-uid-from-step-3>'
+docker run --rm -v /mnt/disks/pooly/appdata/adb_exporter:/app -w /app \
+    python:3.11-slim python -c "
+import json
+raw = open('dashboard.json').read().replace('PROMETHEUS_DS_UID', '$PROM').replace('LOKI_DS_UID', '$LOKI')
+p = json.loads(raw)
+p['dashboard']['uid'] = '$UID_'
+p['overwrite'] = True
+p['message'] = 'short change description'
+open('/app/.payload.json','w').write(json.dumps(p))"
+
+# 5. Ship payload into the Grafana container, POST it, expect HTTP 200.
+docker cp /mnt/disks/pooly/appdata/adb_exporter/.payload.json Grafana:/tmp/payload.json
+docker exec Grafana sh -c "curl -s -o /tmp/resp.json -w 'HTTP %{http_code}\n' \
+    -X POST -H 'Authorization: Bearer $TOKEN' -H 'Content-Type: application/json' \
+    --data @/tmp/payload.json http://localhost:3000/api/dashboards/db; cat /tmp/resp.json"
+
+# 6. Clean up payload artifacts (NOT the backup — keep that).
+rm -f /mnt/disks/pooly/appdata/adb_exporter/.payload.json
+docker exec Grafana sh -c 'rm -f /tmp/payload.json /tmp/resp.json /tmp/ds.json'
+```
+
+After step 5, hand the operator a one-click URL of the form
+`http://$GRAFANA_HOST:3004/d/$UID_/<slug>?orgId=1&from=now-6h&to=now&timezone=browser&var-device=$__all&refresh=30s`
+and **wait for them to confirm the new panels render correctly** before declaring done.
+
+### Pitfalls (these wasted iterations the first time around)
+
+- `admin/admin` is rejected. Don't try it. Ask for a `glsa_...` token.
+- The exporter compose service key is `adb_exporter` (snake), but the container is named `android-adb-exporter`. `docker compose up -d --build adb_exporter` from the observability dir works; `... android-adb-exporter` does not.
+- `docker run python:... -c "open('/tmp/payload.json')"` writes inside the throwaway container, not the host. Always write to a path under `-v $(pwd):/app` and read it from the host afterwards.
+- Don't omit `payload['dashboard']['uid'] = $UID_` — without it Grafana mints a NEW dashboard at a fresh UID, leaving the old one stale. Same UID + `overwrite: true` = in-place update, all existing links keep working.
+- Backups go to `.dashboard-backups/` which is gitignored. Filenames may contain SA-token names and contents embed instance-specific datasource UIDs — keep them out of public commits. Don't delete them after a successful update; bugs surface later and the backup is the rollback path.
+- "Remove the old dashboard" only applies if the update accidentally created a duplicate at a new UID. With this in-place workflow it doesn't — say so explicitly to the operator instead of deleting anything speculatively.

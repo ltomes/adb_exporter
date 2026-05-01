@@ -224,6 +224,73 @@
             ]
           }
         }
+      },
+      {
+        "title": "Kernel Log Capability",
+        "description": "1 = `logcat -b kernel` is readable by the shell uid on this device, so kernel-buffer lines are drained to Loki under category=\"kernel\". 0 = closed off (typical of stock Nvidia Shield builds); rooting the device is the only way to reach kernel logs there.",
+        "type": "stat",
+        "gridPos": { "h": 6, "w": 6, "x": 0, "y": 46 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [{ "expr": "android_kernel_log_available{device=~\"$device\"}", "legendFormat": "{{device}}" }],
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [
+              { "type": "value", "options": { "0": { "text": "Closed", "color": "yellow" }, "1": { "text": "Drainable", "color": "green" } } }
+            ],
+            "thresholds": { "mode": "absolute", "steps": [{ "value": null, "color": "yellow" }, { "value": 1, "color": "green" }] }
+          }
+        },
+        "options": { "textMode": "value_and_name", "colorMode": "background" }
+      },
+      {
+        "title": "Kernel Logs",
+        "description": "Live kernel ring buffer drained from `logcat -b kernel` via the exporter. Only present for devices whose Kernel Log Capability stat reads `Drainable`.",
+        "type": "logs",
+        "gridPos": { "h": 12, "w": 18, "x": 6, "y": 46 },
+        "datasource": { "uid": "LOKI_DS_UID", "type": "loki" },
+        "targets": [
+          {
+            "expr": "{job=\"adb_exporter\", category=\"kernel\", device=~\"$device\"}",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "showTime": true,
+          "showLabels": false,
+          "showCommonLabels": false,
+          "wrapLogMessage": true,
+          "prettifyLogMessage": false,
+          "enableLogDetails": true,
+          "dedupStrategy": "none",
+          "sortOrder": "Descending"
+        }
+      },
+      {
+        "title": "Drain Liveness (seconds since last successful Loki push)",
+        "description": "`time() - android_log_drain_last_success_timestamp`. Stale = drain loop alive but every push failing, or the loop died. Alert when this rises above ~5× the LOG_DRAIN_POLL_INTERVAL.",
+        "type": "stat",
+        "gridPos": { "h": 6, "w": 6, "x": 0, "y": 52 },
+        "datasource": { "uid": "PROMETHEUS_DS_UID" },
+        "targets": [
+          {
+            "expr": "time() - (android_log_drain_last_success_timestamp{device=~\"$device\"} > 0)",
+            "legendFormat": "{{device}}"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "unit": "s",
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                { "value": null, "color": "green" },
+                { "value": 300, "color": "yellow" },
+                { "value": 900, "color": "red" }
+              ]
+            }
+          }
+        },
+        "options": { "colorMode": "background", "graphMode": "none" }
       }
     ],
     "schemaVersion": 39

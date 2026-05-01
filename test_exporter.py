@@ -34,9 +34,19 @@ def _make_collector(name="dev0", host="10.0.0.1", drain=True):
     )
 
 
-def _logcat_output(crash="", boot="", error=""):
-    """Build a fake logcat output matching the drain_logs command structure."""
-    return f"{crash}\n---LOGCAT_SEP---\n{boot}\n---LOGCAT_SEP---\n{error}"
+def _logcat_output(crash="", boot="", error="", kernel=None):
+    """Build a fake logcat output matching the drain_logs command structure.
+
+    When ``kernel`` is provided, it's prepended as an additional section —
+    matching the runtime layout where the kernel buffer (when the device
+    capability probe found it readable) is the first section before
+    crash/boot/error. Defaults to the legacy 3-section layout.
+    """
+    sections = []
+    if kernel is not None:
+        sections.append(kernel)
+    sections.extend([crash, boot, error])
+    return "\n---LOGCAT_SEP---\n".join(sections)
 
 
 # ---------------------------------------------------------------------------
@@ -333,3 +343,141 @@ class TestDrainLivenessMetric:
         c._shell = AsyncMock(return_value="\n".join(["cpu  0 0 0 0 0 0 0 0"] + ["---SEP---"] * 12))
         out = _run(c.collect())
         assert "android_log_drain_last_success_timestamp" not in out
+
+
+# ---------------------------------------------------------------------------
+# Capability probe: detects per-device kernel-buffer readability
+# ---------------------------------------------------------------------------
+#
+# Most stock Android devices expose ``logcat -b kernel`` to the shell uid
+# (gid ``log``); some — notably Nvidia Shield — leave that buffer empty/closed.
+# The probe runs once per successful connect; its result gates whether the
+# drain pipeline includes a kernel section in its batched shell command and
+# whether ``android_kernel_log_available{device}`` reports 1 or 0.
+
+class TestCapabilityProbe:
+    def _probe_with_output(self, output: str) -> bool:
+        c = _make_collector()
+        c._device = MagicMock()
+        c._device.shell = AsyncMock(return_value=output)
+        c._connected = True
+        _run(c._probe_capabilities())
+        return c._kernel_log_available
+
+    def test_probe_marks_available_on_kernel_content(self):
+        assert self._probe_with_output(
+            "04-13 13:34:25.649     0     0 W  : [C0] [mtk_cec] foo"
+        ) is True
+
+    def test_probe_marks_unavailable_on_empty_output(self):
+        assert self._probe_with_output("") is False
+
+    def test_probe_marks_unavailable_on_permission_denied(self):
+        assert self._probe_with_output("logcat: Permission denied") is False
+
+    def test_probe_marks_unavailable_on_unknown_buffer(self):
+        assert self._probe_with_output("logcat: unknown buffer 'kernel'") is False
+
+    def test_probe_preserves_prior_state_on_shell_failure(self):
+        """If the connection drops mid-probe, don't flap the capability metric.
+        ``_shell`` returns ``None`` on shell failure; preserve last known value."""
+        c = _make_collector()
+        c._kernel_log_available = True  # established from prior connect
+        c._shell = AsyncMock(return_value=None)
+        _run(c._probe_capabilities())
+        assert c._kernel_log_available is True
+
+
+# ---------------------------------------------------------------------------
+# Kernel-log drain: gated by capability probe; otherwise behaves like crash/error
+# ---------------------------------------------------------------------------
+
+class TestKernelLogDrain:
+    def test_kernel_buffer_drained_when_available(self):
+        c = _make_collector()
+        c._kernel_log_available = True
+        c._shell = AsyncMock(return_value=_logcat_output(kernel="kern1\nkern2"))
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__ = MagicMock(return_value=MagicMock(status=204))
+            mock_urlopen.return_value.__exit__ = MagicMock(return_value=False)
+            _run(c.drain_logs("http://loki:3100"))
+
+        cmd = c._shell.call_args[0][0]
+        assert "-b kernel" in cmd
+        sent = json.loads(mock_urlopen.call_args[0][0].data.decode())
+        kernel_streams = [s for s in sent["streams"] if s["stream"]["category"] == "kernel"]
+        assert len(kernel_streams) == 1
+        assert [v[1] for v in kernel_streams[0]["values"]] == ["kern1", "kern2"]
+
+    def test_kernel_buffer_not_queried_when_unavailable(self):
+        """Devices that failed the probe must not pay the round-trip cost,
+        and must not produce a 'kernel' stream in Loki."""
+        c = _make_collector()
+        c._kernel_log_available = False
+        c._shell = AsyncMock(return_value=_logcat_output(error="x"))
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__ = MagicMock(return_value=MagicMock(status=204))
+            mock_urlopen.return_value.__exit__ = MagicMock(return_value=False)
+            _run(c.drain_logs("http://loki:3100"))
+
+        cmd = c._shell.call_args[0][0]
+        assert "logcat -b kernel" not in cmd
+        sent = json.loads(mock_urlopen.call_args[0][0].data.decode())
+        cats = {s["stream"]["category"] for s in sent["streams"]}
+        assert "kernel" not in cats
+
+    def test_kernel_marker_independent_of_other_categories(self):
+        c = _make_collector()
+        c._kernel_log_available = True
+        c._shell = AsyncMock(side_effect=[
+            _logcat_output(kernel="K1\nK2", error="E1"),
+            _logcat_output(kernel="K1\nK2\nK3", error="E1"),
+        ])
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__ = MagicMock(return_value=MagicMock(status=204))
+            mock_urlopen.return_value.__exit__ = MagicMock(return_value=False)
+            _run(c.drain_logs("http://loki:3100"))
+            mock_urlopen.reset_mock()
+            _run(c.drain_logs("http://loki:3100"))
+
+        sent = json.loads(mock_urlopen.call_args[0][0].data.decode())
+        cats = {s["stream"]["category"] for s in sent["streams"]}
+        assert cats == {"kernel"}
+        kstream = next(s for s in sent["streams"] if s["stream"]["category"] == "kernel")
+        assert [v[1] for v in kstream["values"]] == ["K3"]
+        assert c._last_log_line["kernel"] == "K3"
+        assert c._last_log_line["error"] == "E1"
+
+
+# ---------------------------------------------------------------------------
+# Capability metric: always exposed, regardless of drain config
+# ---------------------------------------------------------------------------
+#
+# This is informational and lets operators see — across the fleet — which
+# devices' vendors enabled kernel-buffer readability for the shell uid. It
+# must be present even if log drain is disabled, so a fleet-wide query like
+# ``count by (device)(android_kernel_log_available == 1)`` works.
+
+class TestKernelCapabilityMetric:
+    _STUB_SHELL = "\n".join(["cpu  0 0 0 0 0 0 0 0"] + ["---SEP---"] * 12)
+
+    def test_metric_reports_1_when_available(self):
+        c = _make_collector(drain=True)
+        c._kernel_log_available = True
+        c._shell = AsyncMock(return_value=self._STUB_SHELL)
+        out = _run(c.collect())
+        assert 'android_kernel_log_available{device="dev0"} 1' in out
+
+    def test_metric_reports_0_when_unavailable(self):
+        c = _make_collector(drain=True)
+        c._kernel_log_available = False
+        c._shell = AsyncMock(return_value=self._STUB_SHELL)
+        out = _run(c.collect())
+        assert 'android_kernel_log_available{device="dev0"} 0' in out
+
+    def test_metric_present_even_when_drain_disabled(self):
+        c = _make_collector(drain=False)
+        c._kernel_log_available = True
+        c._shell = AsyncMock(return_value=self._STUB_SHELL)
+        out = _run(c.collect())
+        assert 'android_kernel_log_available{device="dev0"} 1' in out

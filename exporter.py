@@ -45,6 +45,10 @@ LOKI_PUSH_TIMEOUT = float(os.environ.get("LOKI_PUSH_TIMEOUT", "5"))  # seconds; 
 LOGCAT_TAIL_CRASH = int(os.environ.get("LOGCAT_TAIL_CRASH", "200"))
 LOGCAT_TAIL_BOOT = int(os.environ.get("LOGCAT_TAIL_BOOT", "50"))
 LOGCAT_TAIL_ERROR = int(os.environ.get("LOGCAT_TAIL_ERROR", "200"))
+# Kernel buffer drain — only used on devices whose capability probe (see
+# AdbDeviceCollector._probe_capabilities) finds `logcat -b kernel` readable
+# by the shell uid. Many stock OEM builds (e.g. Nvidia Shield) leave it empty.
+LOGCAT_TAIL_KERNEL = int(os.environ.get("LOGCAT_TAIL_KERNEL", "200"))
 
 
 def _loki_headers() -> dict[str, str]:
@@ -119,6 +123,10 @@ class AdbDeviceCollector:
         self._last_dmesg_ts: float = 0.0
         self._last_log_line: dict[str, str | None] = {}
         self._last_drain_success_ts: float = 0.0
+        # Capability flags. Set by _probe_capabilities() after each successful
+        # connect; preserved across reconnect failures so the metric doesn't
+        # flap. Kernel-log readability varies by OEM build, not by uptime.
+        self._kernel_log_available: bool = False
 
     async def connect(self) -> bool:
         try:
@@ -130,12 +138,37 @@ class AdbDeviceCollector:
             await self._device.connect(rsa_keys=[signer], auth_timeout_s=10)
             self._connected = True
             _LOGGER.info("Connected to %s (%s:%d)", self.name, self.host, self.port)
+            await self._probe_capabilities()
             return True
         except Exception as err:
             _LOGGER.warning("Connection to %s failed: %s", self.name, err)
             self._connected = False
             self._device = None
             return False
+
+    async def _probe_capabilities(self) -> None:
+        """Probe the device for optional log-source capabilities.
+
+        Currently detects whether ``logcat -b kernel`` is readable to the
+        shell uid (gid ``log``). Some OEM builds — confirmed on Nvidia Shield
+        — leave the kernel buffer empty/closed off, while others (e.g. various
+        MediaTek devices) expose it without root. Re-runs on each successful
+        connect; preserves the prior value if the probe shell call fails so
+        the capability metric doesn't flap during transient connection drops.
+        """
+        out = await self._shell("logcat -b kernel -d -T 1 2>&1")
+        if out is None:
+            return  # shell failed — keep prior known state
+        text = out.strip()
+        # Empty output is treated as "not available" — devices with the buffer
+        # wired up always have boot-time kernel chatter present, so a truly
+        # empty result reliably indicates the buffer is closed to this uid.
+        self._kernel_log_available = bool(
+            text
+            and "Permission denied" not in text
+            and "unknown buffer" not in text
+            and "unrecognized" not in text
+        )
 
     async def _shell(self, cmd: str) -> str | None:
         if not self._connected or not self._device:
@@ -226,6 +259,13 @@ class AdbDeviceCollector:
                 f'android_log_drain_last_success_timestamp{{device="{dev}"}} '
                 f'{self._last_drain_success_ts}'
             )
+
+        # Capability metric: informational, exposed regardless of drain config
+        # so fleet queries can see which devices' kernel buffer is readable.
+        lines.append(
+            f'android_kernel_log_available{{device="{dev}"}} '
+            f'{1 if self._kernel_log_available else 0}'
+        )
 
         return "\n".join(lines) + "\n"
 
@@ -441,13 +481,18 @@ class AdbDeviceCollector:
 
         # logcat -T N = last N entries from the buffer. Per-poll caps are tunable
         # via env (see LOGCAT_TAIL_*); in-process dedup is against last-seen marker.
-        cmd = (
-            f'logcat -d -b crash -T {LOGCAT_TAIL_CRASH} 2>/dev/null; '
-            f'echo "---LOGCAT_SEP---"; '
-            f'logcat -d -b events -s "boot_progress_start" -T {LOGCAT_TAIL_BOOT} 2>/dev/null; '
-            f'echo "---LOGCAT_SEP---"; '
-            f'logcat -d -T {LOGCAT_TAIL_ERROR} *:E 2>/dev/null'
-        )
+        # Kernel section is only included for devices whose capability probe
+        # found the buffer readable — saves a round-trip on devices like Shield
+        # where the buffer is closed to the shell uid.
+        sections: list[tuple[str, str]] = []
+        if self._kernel_log_available:
+            sections.append(("kernel", f'logcat -d -b kernel -T {LOGCAT_TAIL_KERNEL} 2>/dev/null'))
+        sections.extend([
+            ("crash", f'logcat -d -b crash -T {LOGCAT_TAIL_CRASH} 2>/dev/null'),
+            ("boot", f'logcat -d -b events -s "boot_progress_start" -T {LOGCAT_TAIL_BOOT} 2>/dev/null'),
+            ("error", f'logcat -d -T {LOGCAT_TAIL_ERROR} *:E 2>/dev/null'),
+        ])
+        cmd = '; echo "---LOGCAT_SEP---"; '.join(sub for _, sub in sections)
 
         result = await self._shell(cmd)
         if not result:
@@ -456,9 +501,8 @@ class AdbDeviceCollector:
 
         parts = result.split("---LOGCAT_SEP---")
         categories = [
-            ("crash", parts[0].strip() if len(parts) > 0 else ""),
-            ("boot", parts[1].strip() if len(parts) > 1 else ""),
-            ("error", parts[2].strip() if len(parts) > 2 else ""),
+            (name, parts[i].strip() if i < len(parts) else "")
+            for i, (name, _) in enumerate(sections)
         ]
 
         streams = []
